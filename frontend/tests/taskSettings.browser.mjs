@@ -196,3 +196,94 @@ test('realtime view shows load failure instead of idle state when stream and pol
   await expect(page.getByText('当前没有正在同步的任务', { exact: true })).toBeVisible();
   await expect(page.getByText('实时任务加载失败', { exact: true })).toHaveCount(0);
 });
+
+test('switching between waiting, success, and running tabs never leaks stale rows', async (t) => {
+  const page = await openPage(t);
+  const doingTask = [1, 2].map((id) => ({
+    id, taskId: 42, fileName: `running-${id}.mkv`,
+    srcPath: '/source', dstPath: '/backup', status: 1, type: 0, progress: 50, createTime: id,
+  }));
+  const currentTask = {
+    taskId: 42, scanFinish: true, createTime: Math.floor(Date.now() / 1000) - 20, duration: 20,
+    num: { wait: 37, running: 2, success: 10, fail: 0, other: 0 }, doingTask,
+  };
+  let releaseSuccess;
+  const successGate = new Promise((resolve) => { releaseSuccess = resolve; });
+  t.after(() => releaseSuccess());
+  let releaseSecondWaiting;
+  const secondWaitingGate = new Promise((resolve) => { releaseSecondWaiting = resolve; });
+  t.after(() => releaseSecondWaiting());
+  let waitingFetches = 0;
+
+  await page.addInitScript((data) => {
+    const originalFetch = window.fetch;
+    window.fetch = (input, init) => {
+      if (!String(input).startsWith('/svr/job/stream?')) return originalFetch(input, init);
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ code: 200, msg: 'ok', data })}\n\n`));
+          init.signal.addEventListener('abort', () => controller.close(), { once: true });
+        },
+      });
+      return Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } }));
+    };
+  }, currentTask);
+
+  await page.route('**/svr/job?*', async (route) => {
+    const status = new URL(route.request().url()).searchParams.get('status');
+    if (status === '0') {
+      waitingFetches += 1;
+      if (waitingFetches === 2) await secondWaitingGate;
+      return route.fulfill({
+        json: {
+          code: 200, msg: 'ok',
+          data: {
+            count: 37,
+            dataList: [{ id: 100 + waitingFetches, fileName: `waiting-v${waitingFetches}.mkv`, status: 0, type: 0, createTime: 100 }],
+          },
+        },
+      }).catch(() => {});
+    }
+    if (status === '2') {
+      await successGate;
+      return route.fulfill({
+        json: {
+          code: 200, msg: 'ok',
+          data: {
+            count: 10,
+            dataList: [{ id: 201, fileName: 'success-1.mkv', status: 2, type: 0, createTime: 200 }],
+          },
+        },
+      }).catch(() => {});
+    }
+    return route.fulfill({ json: { code: 200, msg: 'ok', data: { count: 0, dataList: [] } } }).catch(() => {});
+  });
+
+  await page.goto(`${baseURL}__task_settings_fixture__`);
+  const waiting = page.getByRole('button', { name: /^等待/ });
+  const running = page.getByRole('button', { name: /^运行中/ });
+  const success = page.getByRole('button', { name: /^成功/ });
+
+  await waiting.click();
+  await expect(page.getByText('waiting-v1.mkv', { exact: true })).toBeVisible();
+
+  // Switch waiting -> success while success request is still pending: waiting rows must disappear immediately.
+  await success.click();
+  await expect(page.getByText('正在更新文件明细', { exact: true })).toBeVisible();
+  await expect(page.getByText('waiting-v1.mkv', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('共 37 条明细', { exact: true })).toHaveCount(0);
+  releaseSuccess();
+  await expect(page.getByText('success-1.mkv', { exact: true })).toBeVisible();
+
+  // Switch success -> running -> waiting while second waiting request is pending: stale waiting-v1 must not reappear.
+  await running.click();
+  await expect(page.getByText('running-1.mkv', { exact: true })).toBeVisible();
+  await expect(page.getByText('running-2.mkv', { exact: true })).toBeVisible();
+  await expect(page.getByText('共 2 条明细', { exact: true })).toBeVisible();
+
+  await waiting.click();
+  await expect(page.getByText('正在更新文件明细', { exact: true })).toBeVisible();
+  await expect(page.getByText('waiting-v1.mkv', { exact: true })).toHaveCount(0);
+  releaseSecondWaiting();
+  await expect(page.getByText('waiting-v2.mkv', { exact: true })).toBeVisible();
+});

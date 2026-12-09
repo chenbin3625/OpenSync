@@ -18,6 +18,20 @@ import {
 const NON_RUNNING_POLL_INTERVAL_MS = 15000;
 const emptyTaskItems: TaskItem[] = [];
 
+type ServerTabSnapshot = {
+  status: number;
+  taskIdentity: string;
+  rows: TaskItem[];
+  total: number;
+};
+
+const emptyServerSnapshot: ServerTabSnapshot = {
+  status: 1,
+  taskIdentity: '',
+  rows: emptyTaskItems,
+  total: 0,
+};
+
 type RealtimeTaskItemsParams = {
   jobId: string;
   enabled: boolean;
@@ -43,8 +57,7 @@ export function useRealtimeTaskItems({
   retryTabTasks: () => void;
 } {
   const [activeTab, setActiveTabValue] = useState(1);
-  const [serverRows, setServerRows] = useState<TaskItem[]>(emptyTaskItems);
-  const [serverTotal, setServerTotal] = useState(0);
+  const [serverSnapshot, setServerSnapshot] = useState<ServerTabSnapshot>(emptyServerSnapshot);
   const [tabTaskPage, setTabTaskPageValue] = useState(1);
   const [serverLoading, setServerLoading] = useState(false);
   const [serverError, setServerError] = useState(false);
@@ -59,6 +72,7 @@ export function useRealtimeTaskItems({
   const setActiveTab = useCallback((status: number) => {
     setActiveTabValue(status);
     setTabTaskPageValue(1);
+    setServerError(false);
   }, []);
 
   const setTabTaskPage = useCallback((page: number) => {
@@ -76,8 +90,7 @@ export function useRealtimeTaskItems({
       abortRef.current?.abort();
       abortRef.current = null;
       tabFetchingRef.current = false;
-      setServerRows(emptyTaskItems);
-      setServerTotal(0);
+      setServerSnapshot(emptyServerSnapshot);
       setServerError(false);
       setServerLoading(false);
       return undefined;
@@ -93,8 +106,7 @@ export function useRealtimeTaskItems({
       abortRef.current?.abort();
       abortRef.current = null;
       tabFetchingRef.current = false;
-      setServerRows(emptyTaskItems);
-      setServerTotal(0);
+      setServerSnapshot(emptyServerSnapshot);
       setServerError(false);
       setServerLoading(activeTab !== 1);
       setTabTaskPageValue(1);
@@ -110,6 +122,7 @@ export function useRealtimeTaskItems({
       abortRef.current?.abort();
       abortRef.current = null;
       tabFetchingRef.current = false;
+      setServerSnapshot(emptyServerSnapshot);
       setServerError(false);
       setServerLoading(false);
       lastLoadedRef.current = loadKey;
@@ -118,8 +131,7 @@ export function useRealtimeTaskItems({
 
     lastLoadedRef.current = loadKey;
     if (resetSnapshot) {
-      setServerRows(emptyTaskItems);
-      setServerTotal(0);
+      setServerSnapshot(emptyServerSnapshot);
     }
 
     const loadTabTasks = async (options: { replace: boolean; showLoading: boolean }) => {
@@ -147,8 +159,11 @@ export function useRealtimeTaskItems({
         }, { silent: true, signal: controller.signal });
         if (controller.signal.aborted || requestID !== requestRef.current) return;
         const { rows, total } = normalizeTaskItemPage(res.data);
-        setServerRows((previous) => options.replace ? rows : mergeTaskItems(previous, rows));
-        setServerTotal(total);
+        setServerSnapshot((previous) => {
+          const sameScope = previous.status === activeTab && previous.taskIdentity === taskIdentity;
+          const nextRows = options.replace || !sameScope ? rows : mergeTaskItems(previous.rows, rows);
+          return { status: activeTab, taskIdentity, rows: nextRows, total };
+        });
         setServerError(false);
       } catch {
         if (controller.signal.aborted || requestID !== requestRef.current) return;
@@ -189,8 +204,16 @@ export function useRealtimeTaskItems({
     tabFetchingRef.current = false;
   }, []);
 
-  const tabTaskList = activeTab === 1 ? currentTask?.doingTask ?? emptyTaskItems : serverRows;
-  const tabTaskTotal = activeTab === 1 ? tabTaskList.length : serverTotal;
+  const hasMatchingServerSnapshot =
+    activeTab !== 1 &&
+    serverSnapshot.status === activeTab &&
+    serverSnapshot.taskIdentity === taskIdentity;
+  const tabTaskList = activeTab === 1
+    ? currentTask?.doingTask ?? emptyTaskItems
+    : (hasMatchingServerSnapshot ? serverSnapshot.rows : emptyTaskItems);
+  const tabTaskTotal = activeTab === 1
+    ? tabTaskList.length
+    : (hasMatchingServerSnapshot ? serverSnapshot.total : 0);
   const pagedTabTaskList = useMemo(() => {
     return pageTaskItems(tabTaskList, activeTab, tabTaskPage, pageSize);
   }, [activeTab, pageSize, tabTaskList, tabTaskPage]);
@@ -202,6 +225,12 @@ export function useRealtimeTaskItems({
     }
   }, [pageSize, tabTaskPage, tabTaskTotal]);
 
+  const pendingServerSnapshot =
+    activeTab !== 1 &&
+    Boolean(enabled && jobId && taskIdentity) &&
+    !hasMatchingServerSnapshot &&
+    !serverError;
+
   return {
     activeTab,
     setActiveTab,
@@ -210,7 +239,7 @@ export function useRealtimeTaskItems({
     tabTaskTotal,
     tabTaskPage,
     setTabTaskPage,
-    tabLoading: activeTab !== 1 && serverLoading,
+    tabLoading: activeTab !== 1 && (serverLoading || pendingServerSnapshot),
     tabError: activeTab !== 1 && serverError,
     retryTabTasks,
   };
