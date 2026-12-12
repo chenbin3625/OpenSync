@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""Unified local release driver (engine v1).
+
+This file is intentionally identical in every repository. Repository-specific
+behaviour lives in release.json and the scripts/release-*.sh hooks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ENGINE_VERSION = "1.0.0"
+SEMVER_RE = re.compile(
+    r"^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+    r"(?:-(?P<pre>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def log(message: str) -> None:
+    print(f"[release] {message}", flush=True)
+
+
+def warn(message: str) -> None:
+    print(f"[release] WARN: {message}", flush=True)
+
+
+def die(message: str) -> None:
+    print(f"[release] ERROR: {message}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def run(cmd, cwd=ROOT, env=None, capture=False, check=True):
+    if isinstance(cmd, str):
+        display = cmd
+        shell = True
+    else:
+        display = shlex.join(cmd)
+        shell = False
+    log(f"$ {display}")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        shell=shell,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+    if check and proc.returncode != 0:
+        if capture:
+            sys.stderr.write(proc.stdout or "")
+            sys.stderr.write(proc.stderr or "")
+        die(f"command failed ({proc.returncode}): {display}")
+    return proc
+
+
+def git(*args, capture=True, check=True):
+    return run(["git", *args], capture=capture, check=check)
+
+
+def git_out(*args) -> str:
+    return (git(*args).stdout or "").strip()
+
+
+def load_config() -> dict:
+    path = ROOT / "release.json"
+    if not path.is_file():
+        die(f"missing {path}")
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        die(f"invalid release.json: {exc}")
+    if cfg.get("schema") != 1:
+        die("release.json schema must be 1")
+    for key in ("repo", "provider", "branch", "tag_prefix", "version_hook", "prepare_hook", "build_hook"):
+        if not cfg.get(key):
+            die(f"release.json missing {key}")
+    return cfg
+
+
+def normalize_version(raw: str) -> tuple[str, re.Match[str]]:
+    version = raw[1:] if raw.startswith("v") else raw
+    match = SEMVER_RE.match(version)
+    if not match:
+        die(f"not a semver version: {raw}")
+    return version, match
+
+
+def dirty_paths() -> list[str]:
+    proc = git("status", "--porcelain=v1", "-z")
+    parts = (proc.stdout or "").split("\0")
+    paths: list[str] = []
+    index = 0
+    while index < len(parts):
+        entry = parts[index]
+        index += 1
+        if not entry:
+            continue
+        status, path = entry[:2], entry[3:]
+        if status[0] in "RC":
+            index += 1
+        paths.append(path)
+    return paths
+
+
+def current_branch() -> str:
+    proc = git("symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+    if proc.returncode != 0:
+        die("detached HEAD; check out the release branch first")
+    return (proc.stdout or "").strip()
+
+
+def tag_exists_local(tag: str) -> bool:
+    return git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}", check=False).returncode == 0
+
+
+def tag_exists_remote(tag: str) -> bool:
+    proc = run(["git", "ls-remote", "--exit-code", "--tags", "origin", f"refs/tags/{tag}"], capture=True, check=False)
+    return proc.returncode == 0
+
+
+def need_tools(names: list[str]) -> None:
+    missing = [name for name in names if shutil.which(name) is None]
+    if missing:
+        die(f"missing required tools: {', '.join(missing)}")
+
+
+def hook_path(name: str) -> Path:
+    return ROOT / name
+
+
+def version_get(cfg: dict) -> str:
+    hook = hook_path(cfg["version_hook"])
+    if not hook.is_file():
+        die(f"missing version hook: {hook}")
+    return (run(["bash", str(hook), "get"], capture=True).stdout or "").strip()
+
+
+def version_set(cfg: dict, version: str) -> None:
+    hook = hook_path(cfg["version_hook"])
+    run(["bash", str(hook), "set", version])
+
+
+def assert_hooks(cfg: dict) -> None:
+    for key in ("version_hook", "prepare_hook", "build_hook"):
+        path = hook_path(cfg[key])
+        if not path.is_file():
+            die(f"missing {key}: {path}")
+
+
+def preflight(cfg: dict, args: argparse.Namespace, version: str, tag: str) -> None:
+    tools = cfg.get("tools", [])
+    if args.build_only:
+        tools = [tool for tool in tools if tool != "gh"]
+    need_tools(tools)
+    assert_hooks(cfg)
+
+    paths = dirty_paths()
+    if paths and not (args.allow_dirty or args.build_only or args.dry_run):
+        die("working tree is dirty; commit or stash first:\n  " + "\n  ".join(paths))
+    if paths and (args.allow_dirty or args.build_only or args.dry_run):
+        warn(f"working tree is dirty ({len(paths)} path(s)); allowed for this run")
+
+    if not args.build_only:
+        branch = current_branch()
+        if branch != cfg["branch"]:
+            die(f"on branch {branch!r}, expected {cfg['branch']!r}")
+        run(["git", "fetch", "origin", "--tags", "--prune"])
+        head = git_out("rev-parse", "HEAD")
+        remote = git_out("rev-parse", f"origin/{cfg['branch']}")
+        if head != remote:
+            die(f"HEAD {head[:12]} is not origin/{cfg['branch']} {remote[:12]}; sync first")
+        if not args.resume:
+            if tag_exists_local(tag) or tag_exists_remote(tag):
+                die(f"tag {tag} already exists; releases are immutable, bump the version")
+
+    current = version_get(cfg)
+    if current != version:
+        if args.resume:
+            die(f"version files say {current}, expected {version}")
+        if args.build_only:
+            die(f"version files say {current}, expected {version}")
+        if not args.bump:
+            die(f"version files say {current}; rerun with --bump or update them to {version}")
+        if args.dry_run:
+            log(f"would bump version files: {current} -> {version}")
+            return
+        log(f"bumping version files: {current} -> {version}")
+        version_set(cfg, version)
+        current = version_get(cfg)
+        if current != version:
+            die(f"version hook did not set {version} (got {current})")
+
+
+def run_verify(cfg: dict) -> None:
+    for command in cfg.get("verify", []):
+        run(command)
+
+
+def run_prepare(cfg: dict, version: str, tag: str) -> None:
+    run(["bash", str(hook_path(cfg["prepare_hook"])), version, tag])
+
+
+def path_allowed(path: str, prefixes: list[str]) -> bool:
+    for prefix in prefixes:
+        clean = prefix.rstrip("/")
+        if path == clean or path.startswith(clean + "/"):
+            return True
+    return False
+
+
+def commit_release_changes(cfg: dict, args: argparse.Namespace, tag: str) -> str:
+    paths = dirty_paths()
+    if not paths:
+        return git_out("rev-parse", "HEAD")
+    allowed = cfg.get("commit_paths", [])
+    unexpected = [path for path in paths if not path_allowed(path, allowed)]
+    if unexpected:
+        die("unexpected working tree changes; refusing to commit:\n  " + "\n  ".join(unexpected))
+    if args.no_commit:
+        die("release prepare changed files and --no-commit was given")
+    run(["git", "add", "-A", "--", *allowed])
+    if git("diff", "--cached", "--quiet", check=False).returncode == 0:
+        return git_out("rev-parse", "HEAD")
+    run(["git", "commit", "-m", f"chore(release): {tag}"])
+    return git_out("rev-parse", "HEAD")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def top_level_files(outdir: Path) -> list[Path]:
+    return sorted(path for path in outdir.iterdir() if path.is_file())
+
+
+def write_checksums(outdir: Path) -> None:
+    lines = []
+    for path in top_level_files(outdir):
+        if path.name == "SHA256SUMS" or path.name.endswith(".sha256"):
+            continue
+        lines.append(f"{sha256_file(path)}  {path.name}")
+    (outdir / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    log(f"wrote SHA256SUMS ({len(lines)} entries)")
+
+
+def tool_versions() -> dict[str, str]:
+    versions = {}
+    for name, cmd in {
+        "go": ["go", "version"],
+        "node": ["node", "--version"],
+        "npm": ["npm", "--version"],
+        "git": ["git", "--version"],
+        "gh": ["gh", "--version"],
+    }.items():
+        if shutil.which(cmd[0]) is None:
+            continue
+        proc = run(cmd, capture=True, check=False)
+        text = (proc.stdout or proc.stderr or "").strip().splitlines()
+        if text:
+            versions[name] = text[0]
+    return versions
+
+
+def docker_release(cfg: dict, tag: str, version: str, commit: str, date: str, outdir: Path, prerelease: bool) -> dict | None:
+    docker = cfg.get("docker") or {}
+    if not docker.get("enabled"):
+        return None
+    if shutil.which("docker") is None:
+        die("docker is required for this repository; install it or rerun with --skip-docker")
+    proc = run(["docker", "buildx", "version"], capture=True, check=False)
+    if proc.returncode != 0:
+        die("docker buildx is not available; install buildx or rerun with --skip-docker")
+
+    image = docker["image"]
+    short = git_out("rev-parse", "--short=7", "HEAD")
+    tags = [f"{image}:{tag}", f"{image}:sha-{short}"]
+    if not prerelease:
+        major, minor, _ = version.split(".", 2)
+        tags.extend([f"{image}:{major}.{minor}"])
+        if docker.get("latest", True):
+            tags.append(f"{image}:latest")
+
+    internal = outdir / ".internal"
+    internal.mkdir(parents=True, exist_ok=True)
+    metadata = internal / "docker-metadata.json"
+    cmd = [
+        "docker", "buildx", "build", "--push",
+        "--platform", ",".join(docker.get("platforms", ["linux/amd64"])),
+        "--file", docker.get("dockerfile", "Dockerfile"),
+        "--metadata-file", str(metadata),
+        "--build-arg", f"VERSION={tag}",
+        "--build-arg", f"COMMIT={commit}",
+        "--build-arg", f"DATE={date}",
+    ]
+    for key, value in (docker.get("build_args") or {}).items():
+        cmd.extend(["--build-arg", f"{key}={value}"])
+    for item in tags:
+        cmd.extend(["--tag", item])
+    cmd.append(docker.get("context", "."))
+    run(cmd)
+
+    digest = None
+    if metadata.is_file():
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+        digest = data.get("containerimage.digest") or (data.get("containerimage.descriptor") or {}).get("digest")
+    if not digest:
+        proc = run(["docker", "buildx", "imagetools", "inspect", f"{image}:{tag}", "--format", "{{json .Manifest}}"], capture=True)
+        digest = json.loads(proc.stdout).get("Digest")
+    if not digest:
+        die("could not determine the pushed image digest")
+    (internal / "docker-digest.txt").write_text(f"{image}:{tag}@{digest}\n", encoding="utf-8")
+    log(f"pushed {image}:{tag} ({digest})")
+    return {"image": image, "tags": tags, "digest": digest}
+
+
+def write_notes(cfg: dict, tag: str, version: str, outdir: Path, docker_info: dict | None) -> Path:
+    proc = run(["git", "describe", "--tags", "--abbrev=0", "HEAD"], capture=True, check=False)
+    previous = (proc.stdout or "").strip()
+    lines = [f"## {tag}", ""]
+    if previous and previous != tag:
+        log_args = [f"{previous}..HEAD"]
+        lines.append(f"Changes since {previous}:")
+    else:
+        log_args = ["-n", "20"]
+        lines.append("Recent changes:")
+    lines.append("")
+    commits = run(["git", "log", "--no-merges", "--pretty=format:- %s (%h)", *log_args], capture=True).stdout or ""
+    changes = [line for line in commits.splitlines() if not line.startswith("- chore(release):")]
+    lines.extend(changes or ["- No changes recorded."])
+    if cfg.get("provider") == "github" and cfg.get("github_repo") and previous and previous != tag:
+        lines.extend(["", f"Full Changelog: https://github.com/{cfg['github_repo']}/compare/{previous}...{tag}"])
+    if docker_info:
+        lines.extend(["", "## Container image", "", f"- `{docker_info['image']}:{tag}@{docker_info['digest']}`"])
+    path = outdir / "RELEASE_NOTES.md"
+    path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return path
+
+
+def write_manifest(cfg: dict, version: str, tag: str, commit: str, epoch: int, outdir: Path, docker_info: dict | None) -> None:
+    assets = []
+    for path in top_level_files(outdir):
+        if path.name in ("release-manifest.json", "SHA256SUMS"):
+            continue
+        assets.append({"name": path.name, "size": path.stat().st_size, "sha256": sha256_file(path)})
+    manifest = {
+        "schema": 1,
+        "engine": ENGINE_VERSION,
+        "repo": cfg["repo"],
+        "version": version,
+        "tag": tag,
+        "commit": commit,
+        "source_date_epoch": epoch,
+        "created_at": datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "assets": assets,
+        "docker": docker_info,
+        "tools": tool_versions(),
+    }
+    (outdir / "release-manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def gh_release_view(repo: str, tag: str) -> dict | None:
+    proc = run(
+        ["gh", "release", "view", tag, "--repo", repo, "--json", "isDraft,isPrerelease,assets"],
+        capture=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return json.loads(proc.stdout)
+
+
+def publish_github(cfg: dict, tag: str, version: str, prerelease: bool, outdir: Path, resume: bool) -> None:
+    repo = cfg["github_repo"]
+    notes = outdir / "RELEASE_NOTES.md"
+    current = gh_release_view(repo, tag)
+    if current and not current.get("isDraft"):
+        die(f"release {tag} is already published; releases are immutable, bump the version")
+    if current and current.get("isDraft") and not resume:
+        die(f"draft release {tag} already exists; rerun with --resume")
+    if not current:
+        cmd = [
+            "gh", "release", "create", tag,
+            "--repo", repo,
+            "--draft",
+            "--verify-tag",
+            "--title", tag,
+            "--notes-file", str(notes),
+        ]
+        if prerelease:
+            cmd.append("--prerelease")
+        run(cmd)
+    else:
+        run(["gh", "release", "edit", tag, "--repo", repo, "--notes-file", str(notes)])
+
+    files = [str(path) for path in top_level_files(outdir)]
+    run(["gh", "release", "upload", tag, "--repo", repo, *files, "--clobber"])
+
+    remote = gh_release_view(repo, tag)
+    if not remote:
+        die(f"release {tag} disappeared after upload")
+    remote_assets = {item["name"]: item for item in remote.get("assets", [])}
+    local_assets = {path.name: path for path in top_level_files(outdir)}
+    if set(remote_assets) != set(local_assets):
+        missing = sorted(set(local_assets) - set(remote_assets))
+        extra = sorted(set(remote_assets) - set(local_assets))
+        die(f"asset set mismatch; missing={missing} extra={extra}")
+    for name, path in local_assets.items():
+        item = remote_assets[name]
+        if int(item.get("size", -1)) != path.stat().st_size:
+            die(f"size mismatch for {name}: local={path.stat().st_size} remote={item.get('size')}")
+        digest = item.get("digest")
+        if digest and digest.startswith("sha256:") and digest[7:] != sha256_file(path):
+            die(f"digest mismatch for {name}")
+    log(f"verified {len(local_assets)} release assets")
+
+    cmd = ["gh", "release", "edit", tag, "--repo", repo, "--draft=false"]
+    if prerelease:
+        cmd.extend(["--prerelease", "--latest=false"])
+    elif cfg.get("latest", True):
+        cmd.append("--latest")
+    run(cmd)
+    log(f"published {tag}")
+
+
+def release_tag(cfg: dict, tag: str) -> None:
+    run(["git", "tag", "-a", tag, "-m", f"Release {tag}"])
+    run(["git", "push", "origin", f"HEAD:refs/heads/{cfg['branch']}"])
+    run(["git", "push", "origin", tag])
+
+
+def print_plan(cfg: dict, args: argparse.Namespace, version: str, tag: str, prerelease: bool) -> None:
+    docker = cfg.get("docker") or {}
+    log("release plan (no changes made)")
+    log(f"  repository : {cfg['repo']}")
+    log(f"  branch     : {cfg['branch']}")
+    log(f"  version    : {version}")
+    log(f"  tag        : {tag}{' (prerelease)' if prerelease else ''}")
+    log(f"  version    : bash {cfg['version_hook']} get|set")
+    log(f"  prepare    : bash {cfg['prepare_hook']} {version} {tag}")
+    log(f"  verify     : {len(cfg.get('verify', []))} command(s)")
+    log(f"  build      : bash {cfg['build_hook']} {version} {tag}")
+    if docker.get("enabled"):
+        log(f"  docker     : {docker.get('image')}:{tag} [{','.join(docker.get('platforms', []))}]")
+    log("  steps      : preflight -> prepare -> verify -> commit -> build -> docker -> manifest -> tag/push -> draft -> upload -> verify -> publish")
+    if args.build_only:
+        log("  mode       : build-only (no commit, tag, push, docker, or release)")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Build and publish a release from this machine.")
+    parser.add_argument("version", nargs="?", help="semver version, with or without a leading v")
+    parser.add_argument("--check", action="store_true", help="print repository release state and exit")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan without changing anything")
+    parser.add_argument("--build-only", action="store_true", help="build and checksum without committing, tagging, or publishing")
+    parser.add_argument("--skip-tests", action="store_true", help="skip the verify commands")
+    parser.add_argument("--skip-docker", action="store_true", help="skip the container build and push")
+    parser.add_argument("--bump", action="store_true", help="update version files with the version hook")
+    parser.add_argument("--resume", action="store_true", help="continue an interrupted draft release")
+    parser.add_argument("--allow-dirty", action="store_true", help="allow a dirty working tree (dry run / rehearsal)")
+    parser.add_argument("--no-commit", action="store_true", help="fail instead of committing version/build changes")
+    return parser.parse_args()
+
+
+def check_mode(cfg: dict) -> None:
+    log(f"engine     : {ENGINE_VERSION}")
+    log(f"repository : {cfg['repo']} ({cfg['provider']})")
+    log(f"branch     : {cfg['branch']}")
+    log(f"head       : {git_out('rev-parse', '--short=12', 'HEAD')}")
+    proc = git("rev-parse", "--short=12", f"origin/{cfg['branch']}", check=False)
+    log(f"origin     : {(proc.stdout or '').strip() or 'unknown'}")
+    tag = run(["git", "describe", "--tags", "--abbrev=0", "HEAD"], capture=True, check=False)
+    log(f"latest tag : {(tag.stdout or '').strip() or 'none'}")
+    try:
+        log(f"version    : {version_get(cfg)}")
+    except SystemExit:
+        log("version    : unavailable")
+    log(f"dirty      : {len(dirty_paths())} path(s)")
+    if cfg.get("docker", {}).get("enabled"):
+        log(f"docker     : {shutil.which('docker') or 'missing'}")
+    assert_hooks(cfg)
+    log("hooks      : ok")
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = load_config()
+    if args.check:
+        check_mode(cfg)
+        return
+    if not args.version:
+        die("version is required (for example: scripts/release 1.2.3)")
+    version, match = normalize_version(args.version)
+    tag = f"{cfg['tag_prefix']}{version}"
+    prerelease = bool(match.group("pre"))
+
+    if args.dry_run:
+        preflight(cfg, args, version, tag)
+        print_plan(cfg, args, version, tag, prerelease)
+        return
+
+    started = time.time()
+    preflight(cfg, args, version, tag)
+
+    if args.resume:
+        if not tag_exists_local(tag):
+            die(f"cannot resume: local tag {tag} does not exist")
+        outdir = ROOT / "dist" / "release" / version
+        if not (outdir / "SHA256SUMS").is_file():
+            die(f"cannot resume: {outdir}/SHA256SUMS is missing")
+        commit = git_out("rev-parse", "HEAD")
+        if not args.skip_docker and (cfg.get("docker") or {}).get("enabled"):
+            warn("resume skips docker; the digest from the first run stays in the draft notes")
+        publish_github(cfg, tag, version, prerelease, outdir, resume=True)
+        log(f"done in {time.time() - started:.1f}s")
+        return
+
+    run_prepare(cfg, version, tag)
+    if args.skip_tests:
+        warn("skipping verify commands")
+    else:
+        run_verify(cfg)
+
+    if args.build_only:
+        commit = git_out("rev-parse", "HEAD")
+    else:
+        commit = commit_release_changes(cfg, args, tag)
+    epoch = int(git_out("show", "-s", "--format=%ct", "HEAD"))
+    date = datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    outdir = ROOT / "dist" / "release" / version
+    if outdir.exists():
+        shutil.rmtree(outdir)
+    outdir.mkdir(parents=True)
+
+    env = os.environ.copy()
+    env.update({
+        "VERSION": version,
+        "VERSION_TAG": tag,
+        "COMMIT": commit,
+        "DATE": date,
+        "SOURCE_DATE_EPOCH": str(epoch),
+        "OUTDIR": str(outdir),
+    })
+    run(["bash", str(hook_path(cfg["build_hook"])), version, tag, str(outdir)], env=env)
+    if not top_level_files(outdir):
+        die(f"build hook produced no files in {outdir}")
+
+    docker_info = None
+    if args.skip_docker:
+        warn("skipping docker build and push")
+    elif (cfg.get("docker") or {}).get("enabled"):
+        docker_info = docker_release(cfg, tag, version, commit, date, outdir, prerelease)
+
+    write_notes(cfg, tag, version, outdir, docker_info)
+    write_manifest(cfg, version, tag, commit, epoch, outdir, docker_info)
+    write_checksums(outdir)
+
+    if args.build_only:
+        log(f"build-only complete: {outdir}")
+        log(f"done in {time.time() - started:.1f}s")
+        return
+
+    release_tag(cfg, tag)
+    if cfg["provider"] == "github":
+        publish_github(cfg, tag, version, prerelease, outdir, resume=False)
+    elif cfg["provider"] == "none":
+        log("provider is none; tag and branch pushed, no hosted release created")
+    else:
+        die(f"unsupported provider: {cfg['provider']}")
+    log(f"done in {time.time() - started:.1f}s")
+
+
+if __name__ == "__main__":
+    main()
