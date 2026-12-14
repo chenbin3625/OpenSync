@@ -22,8 +22,8 @@ import (
 const maxNotifyResponseBytes = 1 << 20 // 1MB
 
 var (
-	awsIPv6IMDS     = net.ParseIP("fd00:ec2::254")
-	alibabaIMDSIP   = net.ParseIP("100.100.100.200")
+	awsIPv6IMDS      = net.ParseIP("fd00:ec2::254")
+	alibabaIMDSIP    = net.ParseIP("100.100.100.200")
 	notifyHTTPClient = &http.Client{
 		Timeout:       30 * time.Second,
 		CheckRedirect: checkNotifyRedirect,
